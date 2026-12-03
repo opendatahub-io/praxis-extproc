@@ -24,7 +24,10 @@ use hyper::{
     body::{Frame, Incoming},
     service::service_fn,
 };
+use praxis_extproc::server::PraxisExtProc;
+use praxis_proto::envoy::service::ext_proc::v3::external_processor_server::ExternalProcessorServer;
 use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
+use tonic::transport::Channel;
 
 use super::*;
 
@@ -172,6 +175,7 @@ struct World {
     children: Vec<Process>,
     finish: Arc<Notify>,
     first_frame: Arc<Notify>,
+    health_address: SocketAddr,
     metrics_address: SocketAddr,
     nemo: Harness,
     requests: Arc<Mutex<Vec<http::HeaderMap>>>,
@@ -246,11 +250,12 @@ impl World {
         let reserved_metrics = reserve_address();
         let grpc = reserved_grpc.local_addr().unwrap();
         let frontend = reserved_frontend.local_addr().unwrap();
+        let health_address = reserved_health.local_addr().unwrap();
         let metrics_address = reserved_metrics.local_addr().unwrap();
         let mut cfg = support::configuration(&nemo.endpoint, translation, 2_097_152);
         configure(&mut cfg);
         cfg.server.grpc_address = grpc.to_string();
-        cfg.server.health_address = reserved_health.local_addr().unwrap().to_string();
+        cfg.server.health_address = health_address.to_string();
         cfg.server.metrics_address = metrics_address.to_string();
         let config_path = directory.join("extproc.yaml");
         // metrics_auth defaults to enabled and exits when this process has no kubeconfig.
@@ -302,6 +307,7 @@ impl World {
             children: vec![extproc, proxy],
             finish,
             first_frame,
+            health_address,
             metrics_address,
             nemo,
             requests: record.requests,
@@ -335,8 +341,12 @@ impl World {
     }
 
     fn request(&self, selected: (bool, bool), stream: bool) -> reqwest::RequestBuilder {
+        self.request_within(selected, stream, DEADLINE)
+    }
+
+    fn request_within(&self, selected: (bool, bool), stream: bool, timeout: Duration) -> reqwest::RequestBuilder {
         reqwest::Client::builder()
-            .timeout(DEADLINE)
+            .timeout(timeout)
             .no_proxy()
             .build()
             .unwrap()
@@ -347,6 +357,58 @@ impl World {
                 if selected.1 { "true" } else { "false" },
             )
             .json(&json!({"model":"test","messages":[{"role":"user","content":"hello"}],"stream":stream}))
+    }
+
+    #[cfg(unix)]
+    fn terminate_extproc(&self) {
+        let status = Command::new("kill")
+            .args(["-TERM", &self.children[0].0.id().to_string()])
+            .status()
+            .expect("signal ext-proc");
+        assert!(status.success(), "SIGTERM must reach ext-proc");
+    }
+
+    /// Waits until the health sidecar reports ExtProc as `NotServing`, the signal
+    /// readiness probes read when the graceful drain begins.
+    async fn wait_not_serving(&self) {
+        let service = <ExternalProcessorServer<PraxisExtProc> as tonic::server::NamedService>::NAME.to_owned();
+        let not_serving = i32::from(tonic_health::pb::health_check_response::ServingStatus::NotServing);
+        tokio::time::timeout(DEADLINE, async {
+            loop {
+                if let Ok(channel) = Channel::from_shared(format!("http://{}", self.health_address))
+                    .expect("valid health uri")
+                    .connect()
+                    .await
+                {
+                    let mut client = tonic_health::pb::health_client::HealthClient::new(channel);
+                    if let Ok(response) = client
+                        .check(tonic_health::pb::HealthCheckRequest {
+                            service: service.clone(),
+                        })
+                        .await
+                        && response.into_inner().status == not_serving
+                    {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("ext-proc must report NotServing once draining");
+    }
+
+    async fn wait_extproc_exit(&mut self, within: Duration) -> std::process::ExitStatus {
+        tokio::time::timeout(within, async {
+            loop {
+                if let Some(status) = self.children[0].0.try_wait().expect("poll ext-proc exit") {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("ext-proc must exit after the drain")
     }
 
     fn assert_selection_headers_removed(&self) {
@@ -1171,4 +1233,73 @@ async fn extproc_releases_guarded_bodies_intact_through_envoy() {
             "{mode}: an accepted body must not be counted as rejected"
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn envoy_drains_in_flight_stream_and_does_not_serve_mid_drain_requests() {
+    let mut world = World::new("STREAMED", NemoReply::Pass, true).await;
+
+    let held = world
+        .request_within((false, false), false, Duration::from_secs(30))
+        .send()
+        .await
+        .expect("the held request must reach the backend");
+    assert_eq!(held.status(), 200, "the held request must be accepted before the drain");
+    tokio::time::timeout(DEADLINE, world.first_frame.notified())
+        .await
+        .expect("the backend must hold the response open so the stream is in flight at SIGTERM");
+
+    world.terminate_extproc();
+    world.wait_not_serving().await;
+    world.terminate_extproc();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut mid_drain = Box::pin(
+        world
+            .request_within((false, false), false, Duration::from_secs(15))
+            .send(),
+    );
+    let answered_early = tokio::select! {
+        biased;
+        outcome = &mut mid_drain => Some(outcome),
+        () = tokio::time::sleep(Duration::from_millis(100)) => None,
+    };
+
+    world.finish.notify_one();
+    let body: serde_json::Value = serde_json::from_str(&held.text().await.unwrap())
+        .expect("the drain must let the held response finish complete, not cut it");
+    assert_eq!(body["choices"][0]["message"]["content"], "private answer");
+
+    let status = world.wait_extproc_exit(DEADLINE).await;
+    assert!(status.success(), "a clean drain must exit 0, got {status}");
+    assert_eq!(
+        world.requests.lock().unwrap().len(),
+        1,
+        "the mid-drain request must never reach the backend"
+    );
+
+    let outcome = match answered_early {
+        Some(outcome) => outcome,
+        None => tokio::time::timeout(Duration::from_secs(16), &mut mid_drain)
+            .await
+            .expect("the mid-drain request must be answered, not left pending"),
+    };
+    match outcome {
+        Ok(response) => assert!(
+            !response.status().is_success(),
+            "the mid-drain request must not succeed, got {}",
+            response.status()
+        ),
+        Err(error) => assert!(
+            !error.is_builder() && !error.is_connect() && !error.is_timeout(),
+            "the mid-drain request must reach the gateway and be refused: {error}"
+        ),
+    }
+    drop(mid_drain);
+
+    assert!(
+        world.children[1].0.try_wait().unwrap().is_none(),
+        "Envoy must still be running"
+    );
 }
