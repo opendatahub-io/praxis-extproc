@@ -34,6 +34,11 @@ use super::*;
 mod rejection;
 
 const DEADLINE: Duration = Duration::from_secs(10);
+/// Envoy's `ext_proc` `grpc_service.timeout` and `message_timeout` in `extproc_filter_config`; a request
+/// that extproc never picks up is answered with 504 once this fires.
+const EXTPROC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time for Envoy to receive extproc's GOAWAY after SIGTERM before the drain test sends its next request.
+const GOAWAY_SETTLE: Duration = Duration::from_millis(50);
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 // Serialize allocation through readiness so another world's backend cannot
 // claim a port released just before a child process binds it.
@@ -1253,23 +1258,26 @@ async fn envoy_drains_in_flight_stream_and_does_not_serve_mid_drain_requests() {
     world.terminate_extproc();
     world.wait_not_serving().await;
     world.terminate_extproc();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(GOAWAY_SETTLE).await;
 
-    let mut mid_drain = Box::pin(
-        world
-            .request_within((false, false), false, Duration::from_secs(15))
-            .send(),
+    let mid_drain = world
+        .request_within((false, false), false, EXTPROC_TIMEOUT + DEADLINE)
+        .send()
+        .await
+        .expect("Envoy must answer the mid-drain request before the client gives up");
+    assert_eq!(
+        mid_drain.status(),
+        504,
+        "a draining extproc must not pick up a new request, so Envoy's ext_proc timeout answers it"
     );
-    let answered_early = tokio::select! {
-        biased;
-        outcome = &mut mid_drain => Some(outcome),
-        () = tokio::time::sleep(Duration::from_millis(100)) => None,
-    };
 
     world.finish.notify_one();
     let body: serde_json::Value = serde_json::from_str(&held.text().await.unwrap())
-        .expect("the drain must let the held response finish complete, not cut it");
-    assert_eq!(body["choices"][0]["message"]["content"], "private answer");
+        .expect("neither the drain nor the second SIGTERM may cut the held response short");
+    assert_eq!(
+        body["choices"][0]["message"]["content"], "private answer",
+        "the held response must arrive intact"
+    );
 
     let status = world.wait_extproc_exit(DEADLINE).await;
     assert!(status.success(), "a clean drain must exit 0, got {status}");
@@ -1278,26 +1286,6 @@ async fn envoy_drains_in_flight_stream_and_does_not_serve_mid_drain_requests() {
         1,
         "the mid-drain request must never reach the backend"
     );
-
-    let outcome = match answered_early {
-        Some(outcome) => outcome,
-        None => tokio::time::timeout(Duration::from_secs(16), &mut mid_drain)
-            .await
-            .expect("the mid-drain request must be answered, not left pending"),
-    };
-    match outcome {
-        Ok(response) => assert!(
-            !response.status().is_success(),
-            "the mid-drain request must not succeed, got {}",
-            response.status()
-        ),
-        Err(error) => assert!(
-            !error.is_builder() && !error.is_connect() && !error.is_timeout(),
-            "the mid-drain request must reach the gateway and be refused: {error}"
-        ),
-    }
-    drop(mid_drain);
-
     assert!(
         world.children[1].0.try_wait().unwrap().is_none(),
         "Envoy must still be running"
