@@ -44,6 +44,43 @@ static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 // claim a port released just before a child process binds it.
 static WORLD_STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+// The extproc cluster and filter settings from this repo's ODH `EnvoyFilter`
+// (deploy/overlays/odh/envoy-filter.yaml), written out so the test keeps the
+// deployed values. ai-gateway-controller vendors the same file for MaaS tenants
+// (config/manifests/praxis-extproc/overlays/odh). Update these if either changes.
+
+/// HTTP/2 keepalive PING interval.
+const PRODUCTION_H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long Envoy waits for a PING to be answered before closing the connection.
+const PRODUCTION_H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// HTTP/2 stream limit per extproc connection.
+const PRODUCTION_H2_MAX_CONCURRENT_STREAMS: u32 = 8;
+
+/// Idle seconds before the first TCP keepalive probe.
+const PRODUCTION_TCP_KEEPALIVE_TIME_SECS: u32 = 120;
+
+/// Seconds between TCP keepalive probes.
+const PRODUCTION_TCP_KEEPALIVE_INTERVAL_SECS: u32 = 30;
+
+/// Unanswered TCP keepalive probes before the connection is dropped.
+const PRODUCTION_TCP_KEEPALIVE_PROBES: u32 = 3;
+
+/// Both `grpc_service.timeout` and `message_timeout`.
+const PRODUCTION_EXTPROC_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Key of Envoy's upstream HTTP protocol options extension.
+const HTTP_PROTOCOL_OPTIONS: &str = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions";
+
+/// Envoy adds up to this much random jitter to the keepalive interval (`interval_jitter` default in
+/// `KeepaliveSettings`, `protocol.proto`), so a PING can come this much later than the interval.
+const ENVOY_KEEPALIVE_JITTER_PERCENT: u32 = 15;
+
+/// Slack on top of the keepalive cycle, so a PING sent late under the full tier's parallel load still
+/// falls inside the idle period.
+const KEEPALIVE_MARGIN: Duration = Duration::from_secs(3);
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn envoy_releases_sse_before_the_backend_is_allowed_to_finish() {
     for input in [false, true] {
@@ -175,6 +212,8 @@ impl Drop for Process {
 }
 
 struct World {
+    /// Envoy's admin listener, for `/stats` and `/config_dump`.
+    admin_address: SocketAddr,
     /// Request bodies exactly as the backend received them, in arrival order.
     bodies: Arc<Mutex<Vec<Bytes>>>,
     children: Vec<Process>,
@@ -217,7 +256,7 @@ impl World {
     }
 
     async fn configured(
-        modes: EnvoyModes<'_>,
+        mut modes: EnvoyModes<'_>,
         reply: NemoReply,
         hold_json: bool,
         configure: impl FnOnce(&mut praxis_extproc::config::ExtProcConfig),
@@ -253,10 +292,13 @@ impl World {
         let reserved_frontend = reserve_address();
         let reserved_health = reserve_address();
         let reserved_metrics = reserve_address();
+        let reserved_admin = reserve_address();
         let grpc = reserved_grpc.local_addr().unwrap();
         let frontend = reserved_frontend.local_addr().unwrap();
         let health_address = reserved_health.local_addr().unwrap();
         let metrics_address = reserved_metrics.local_addr().unwrap();
+        let admin_address = reserved_admin.local_addr().unwrap();
+        modes.admin = Some(admin_address);
         let mut cfg = support::configuration(&nemo.endpoint, translation, 2_097_152);
         configure(&mut cfg);
         cfg.server.grpc_address = grpc.to_string();
@@ -297,7 +339,7 @@ impl World {
         let envoy_path = directory.join("envoy.json");
         std::fs::write(&envoy_path, envoy_config(modes, frontend, grpc, backend).to_string()).unwrap();
         let envoy_log = std::fs::File::create(directory.join("envoy.log")).unwrap();
-        drop(reserved_frontend);
+        drop((reserved_frontend, reserved_admin));
         let proxy = Process(
             Command::new(envoy)
                 .args(["--concurrency", "1", "--disable-hot-restart", "-c"])
@@ -308,6 +350,7 @@ impl World {
                 .unwrap(),
         );
         let mut world = Self {
+            admin_address,
             bodies: record.bodies,
             children: vec![extproc, proxy],
             finish,
@@ -319,7 +362,7 @@ impl World {
             task,
             url: format!("http://{frontend}/v1/chat/completions"),
         };
-        for address in [grpc, frontend] {
+        for address in [grpc, frontend, admin_address] {
             tokio::time::timeout(DEADLINE, async {
                 loop {
                     for child in &mut world.children {
@@ -442,6 +485,82 @@ impl World {
         page.lines()
             .find_map(|line| line.strip_prefix("praxis_extproc_body_size_rejections_total "))
             .map_or(0, |value| value.trim().parse().unwrap())
+    }
+
+    /// GET a path from Envoy's admin listener.
+    async fn envoy_admin(&self, path: &str) -> String {
+        reqwest::Client::builder()
+            .timeout(DEADLINE)
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{}{path}", self.admin_address))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    }
+
+    /// One Envoy counter. A missing stat fails rather than reading as zero,
+    /// so a misspelled name cannot pass a "nothing happened" assertion.
+    async fn envoy_stat(&self, name: &str) -> u64 {
+        let prefix = format!("{name}: ");
+        self.envoy_admin("/stats")
+            .await
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("Envoy reports no stat {name}"))
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// Envoy still uses its first extproc connection, has closed none, and
+    /// every keepalive PING was acknowledged, as RFC 9113 section 6.7 requires.
+    async fn assert_extproc_connection_survived(&self, context: &str) {
+        assert_eq!(
+            self.envoy_stat("cluster.extproc.upstream_cx_total").await,
+            1,
+            "{context}: Envoy must keep its first extproc connection, not open another"
+        );
+        assert_eq!(
+            self.envoy_stat("cluster.extproc.upstream_cx_destroy").await,
+            0,
+            "{context}: the extproc connection must not be closed"
+        );
+        assert_eq!(
+            self.envoy_stat("cluster.extproc.http2.keepalive_timeout").await,
+            0,
+            "{context}: extproc must answer every keepalive PING"
+        );
+    }
+
+    /// Guards against a vacuous pass: without keepalive on the extproc
+    /// cluster Envoy sends no PINGs, and the survival checks prove nothing.
+    async fn assert_production_keepalive_loaded(&self) {
+        let dump: serde_json::Value =
+            serde_json::from_str(&self.envoy_admin("/config_dump?resource=static_clusters").await).unwrap();
+        let cluster = dump["configs"]
+            .as_array()
+            .expect("config_dump lists the static clusters")
+            .iter()
+            .map(|entry| &entry["cluster"])
+            .find(|cluster| cluster["name"] == "extproc")
+            .expect("config_dump contains the extproc cluster");
+        let protocol_options = &cluster["typed_extension_protocol_options"][HTTP_PROTOCOL_OPTIONS];
+        let keepalive = &protocol_options["explicit_http_config"]["http2_protocol_options"]["connection_keepalive"];
+        assert_eq!(
+            keepalive["interval"],
+            envoy_duration(PRODUCTION_H2_KEEPALIVE_INTERVAL),
+            "Envoy must run the extproc cluster with production's keepalive: {cluster}"
+        );
+        assert_eq!(
+            keepalive["timeout"],
+            envoy_duration(PRODUCTION_H2_KEEPALIVE_TIMEOUT),
+            "Envoy must run the extproc cluster with production's keepalive: {cluster}"
+        );
     }
 
     /// POST a chat-completions body padded with trailing whitespace to
@@ -589,6 +708,9 @@ async fn backend_response(
 
 #[derive(Clone, Copy)]
 struct EnvoyModes<'a> {
+    /// Envoy's admin listener, for `/stats` and `/config_dump`; `None` runs
+    /// Envoy without one.
+    admin: Option<SocketAddr>,
     /// Envoy's listener `per_connection_buffer_limit_bytes`; `None` keeps
     /// Envoy's default.
     buffer_limit: Option<u32>,
@@ -596,6 +718,10 @@ struct EnvoyModes<'a> {
     /// on the extproc process; `None` keeps the binary's default.
     grpc_max_recv: Option<usize>,
     no_header_wait: bool,
+    /// Give the extproc cluster production's connection settings (HTTP/2
+    /// keepalive, stream limit, TCP keepalive) and production's `ext_proc`
+    /// timeouts; `false` keeps the bare test cluster.
+    production_extproc_connection: bool,
     request: &'a str,
     request_trailers: &'a str,
     response: &'a str,
@@ -604,9 +730,11 @@ struct EnvoyModes<'a> {
 impl<'a> EnvoyModes<'a> {
     fn new(request: &'a str, response: &'a str, no_header_wait: bool) -> Self {
         Self {
+            admin: None,
             buffer_limit: None,
             grpc_max_recv: None,
             no_header_wait,
+            production_extproc_connection: false,
             request,
             request_trailers: "SEND",
             response,
@@ -615,12 +743,17 @@ impl<'a> EnvoyModes<'a> {
 }
 
 fn extproc_filter_config(modes: EnvoyModes<'_>) -> serde_json::Value {
+    let timeout = envoy_duration(if modes.production_extproc_connection {
+        PRODUCTION_EXTPROC_TIMEOUT
+    } else {
+        EXTPROC_TIMEOUT
+    });
     json!({
         "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor",
-        "grpc_service": {"envoy_grpc": {"cluster_name": "extproc"}, "timeout": "10s"},
+        "grpc_service": {"envoy_grpc": {"cluster_name": "extproc"}, "timeout": timeout},
         "failure_mode_allow": false,
         "allow_mode_override": true,
-        "message_timeout": "10s",
+        "message_timeout": timeout,
         "send_body_without_waiting_for_header_response": modes.no_header_wait,
         "processing_mode": {
             "request_header_mode": "SEND",
@@ -642,7 +775,16 @@ fn envoy_config(
     let address = |port| json!({"socket_address":{"address":"127.0.0.1","port_value":port}});
     let cluster = |name: &str, endpoint: SocketAddr| json!({"name":name,"type":"STATIC","connect_timeout":"2s","load_assignment":{"cluster_name":name,"endpoints":[{"lb_endpoints":[{"endpoint":{"address":address(endpoint.port())}}]}]}});
     let mut processor = cluster("extproc", grpc);
-    processor["http2_protocol_options"] = json!({});
+    if modes.production_extproc_connection {
+        processor["typed_extension_protocol_options"] = production_extproc_protocol_options();
+        processor["upstream_connection_options"] = json!({"tcp_keepalive": {
+            "keepalive_time": PRODUCTION_TCP_KEEPALIVE_TIME_SECS,
+            "keepalive_interval": PRODUCTION_TCP_KEEPALIVE_INTERVAL_SECS,
+            "keepalive_probes": PRODUCTION_TCP_KEEPALIVE_PROBES,
+        }});
+    } else {
+        processor["http2_protocol_options"] = json!({});
+    }
     let mut config = json!({"static_resources":{
         "listeners":[{"name":"http","address":address(frontend.port()),"filter_chains":[{"filters":[{"name":"envoy.filters.network.http_connection_manager","typed_config":{
             "@type":"type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager","stat_prefix":"test","http_protocol_options":{"enable_trailers":true},"route_config":{"name":"test","virtual_hosts":[{"name":"all","domains":["*"],"routes":[{"match":{"prefix":"/"},"route":{"cluster":"backend","timeout":"0s"}}]}]},
@@ -651,7 +793,47 @@ fn envoy_config(
     if let Some(limit) = modes.buffer_limit {
         config["static_resources"]["listeners"][0]["per_connection_buffer_limit_bytes"] = json!(limit);
     }
+    if let Some(admin) = modes.admin {
+        config["admin"] = json!({"address": address(admin.port())});
+    }
     config
+}
+
+/// A duration in Envoy's JSON form, e.g. `5s` or `0.5s`.
+fn envoy_duration(duration: Duration) -> String {
+    format!("{}s", duration.as_secs_f64())
+}
+
+/// The extproc cluster's `typed_extension_protocol_options` as production sets them.
+fn production_extproc_protocol_options() -> serde_json::Value {
+    let mut options = json!({});
+    options[HTTP_PROTOCOL_OPTIONS] = json!({
+        "@type": format!("type.googleapis.com/{HTTP_PROTOCOL_OPTIONS}"),
+        "explicit_http_config": {"http2_protocol_options": {
+            "connection_keepalive": {
+                "interval": envoy_duration(PRODUCTION_H2_KEEPALIVE_INTERVAL),
+                "timeout": envoy_duration(PRODUCTION_H2_KEEPALIVE_TIMEOUT),
+            },
+            "max_concurrent_streams": PRODUCTION_H2_MAX_CONCURRENT_STREAMS,
+        }},
+    });
+    options
+}
+
+/// Production connection settings on the extproc cluster, production request mode. Production response modes
+/// are those ai-gateway-controller allows: `STREAMED` (default), `BUFFERED` (output guardrails) and `NONE`.
+fn production_connection_modes(response_mode: &str) -> EnvoyModes<'_> {
+    let mut modes = EnvoyModes::new("BUFFERED", response_mode, false);
+    modes.production_extproc_connection = true;
+    modes
+}
+
+/// Long enough for keepalive PINGs to be sent and their answers awaited.
+/// Derived from the production values so it follows them if they change.
+fn keepalive_window() -> Duration {
+    PRODUCTION_H2_KEEPALIVE_INTERVAL * (100 + ENVOY_KEEPALIVE_JITTER_PERCENT) / 100
+        + PRODUCTION_H2_KEEPALIVE_TIMEOUT
+        + KEEPALIVE_MARGIN
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1290,4 +1472,89 @@ async fn envoy_drains_in_flight_stream_and_does_not_serve_mid_drain_requests() {
         world.children[1].0.try_wait().unwrap().is_none(),
         "Envoy must still be running"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn envoy_reuses_the_extproc_connection_after_an_idle_period() {
+    let world = World::configured(production_connection_modes("STREAMED"), NemoReply::Pass, false, |_| {}).await;
+    assert_eq!(
+        world.send((false, false), false).await.status(),
+        200,
+        "the first request must succeed"
+    );
+    world.assert_production_keepalive_loaded().await;
+    assert_eq!(
+        world.envoy_stat("cluster.extproc.upstream_cx_total").await,
+        1,
+        "the first request must open exactly one extproc connection"
+    );
+
+    tokio::time::sleep(keepalive_window()).await;
+
+    let after_idle = world.send((false, false), false).await;
+    assert_eq!(
+        after_idle.status(),
+        200,
+        "the request after the idle period must succeed"
+    );
+    assert!(
+        after_idle.text().await.unwrap().contains("private answer"),
+        "the request after the idle period must return the backend's answer"
+    );
+    world.assert_extproc_connection_survived("after the idle period").await;
+    assert_eq!(
+        world.requests.lock().unwrap().len(),
+        2,
+        "both requests must reach the backend"
+    );
+}
+
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn envoy_keeps_a_quiet_extproc_stream_alive(
+    #[values("STREAMED", "BUFFERED", "FULL_DUPLEX_STREAMED")] response_mode: &str,
+) {
+    let world = World::configured(
+        production_connection_modes(response_mode),
+        NemoReply::Pass,
+        true,
+        |_| {},
+    )
+    .await;
+    let request = world.request_within((false, false), false, keepalive_window() + DEADLINE);
+    let held = tokio::spawn(async move {
+        let response = request.send().await.expect(
+            "the held request must get a response; it runs in its own task because in BUFFERED mode Envoy \
+             sends no response headers until the body is complete",
+        );
+        (response.status(), response.text().await.unwrap())
+    });
+    tokio::time::timeout(DEADLINE, world.first_frame.notified())
+        .await
+        .expect("the backend must hold the response open so the extproc stream stays open");
+    world.assert_production_keepalive_loaded().await;
+
+    tokio::time::sleep(keepalive_window()).await;
+    world
+        .assert_extproc_connection_survived(&format!("{response_mode}: during the silence"))
+        .await;
+
+    world.finish.notify_one();
+    let (status, body) = tokio::time::timeout(DEADLINE, held)
+        .await
+        .expect("the held response must finish once released")
+        .unwrap();
+    assert_eq!(
+        status, 200,
+        "{response_mode}: the held response must succeed after the silence"
+    );
+    let body: serde_json::Value = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("{response_mode}: the quiet stream must complete, not be cut: {error}"));
+    assert_eq!(
+        body["choices"][0]["message"]["content"], "private answer",
+        "{response_mode}: the held response must carry the backend's full answer"
+    );
+    world
+        .assert_extproc_connection_survived(&format!("{response_mode}: after the response"))
+        .await;
 }
