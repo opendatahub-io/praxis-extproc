@@ -1521,7 +1521,10 @@ async fn envoy_keeps_a_quiet_extproc_stream_alive(
         |_| {},
     )
     .await;
-    let request = world.request_within((false, false), false, keepalive_window() + DEADLINE);
+    // Production sets BUFFERED only for output guardrails, and extproc overrides it to STREAMED when no
+    // output guardrail is selected, so the BUFFERED case must select one to stay buffered.
+    let buffered = response_mode == "BUFFERED";
+    let request = world.request_within((false, buffered), false, keepalive_window() + DEADLINE);
     let held = tokio::spawn(async move {
         let response = request.send().await.expect(
             "the held request must get a response; it runs in its own task because in BUFFERED mode Envoy \
@@ -1554,6 +1557,15 @@ async fn envoy_keeps_a_quiet_extproc_stream_alive(
         body["choices"][0]["message"]["content"], "private answer",
         "{response_mode}: the held response must carry the backend's full answer"
     );
+    let calls = world.nemo.calls();
+    if buffered {
+        // The output guardrail ran, so it was selected and extproc had no reason to override BUFFERED.
+        assert_eq!(calls.len(), 1, "BUFFERED: exactly the output guardrail must run");
+        assert_eq!(calls[0]["guardrails"]["rail_types"][0], "output");
+        assert_eq!(calls[0]["messages"][0]["content"], "private answer");
+    } else {
+        assert!(calls.is_empty(), "{response_mode}: no guardrail is selected");
+    }
     world
         .assert_extproc_connection_survived(&format!("{response_mode}: after the response"))
         .await;
