@@ -665,8 +665,8 @@ async fn extproc_forwards_large_bodies_intact_through_envoy() {
 
     for mode in ["BUFFERED", "FULL_DUPLEX_STREAMED"] {
         tracing::info!(
-            "{mode}: under BUFFERED extproc only continues and Envoy forwards its own copy of the body; under \
-             FULL_DUPLEX_STREAMED extproc streams the body back"
+            "{mode}: under BUFFERED extproc returns the accumulated body as a full body replacement; under \
+             FULL_DUPLEX_STREAMED extproc returns it as streamed chunks"
         );
         let world = World::configured(production_modes(mode), NemoReply::Pass, false, |cfg| {
             cfg.server.max_body_bytes = praxis_extproc::config::MaxBodyBytes::try_from(PRODUCTION_MAX_BODY).unwrap();
