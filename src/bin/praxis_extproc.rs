@@ -503,11 +503,14 @@ async fn serve_grpc(
 struct ShutdownControls {
     /// Resolves when graceful shutdown should begin, starting tonic's drain.
     ///
-    /// tonic's `serve_with_shutdown` closes the listener immediately here — it
-    /// has no in-process lameduck that keeps accepting new connections during a
-    /// grace window (see grpc-rust#1940). Deployments therefore rely on a k8s
-    /// preStop lameduck to stop routing before SIGTERM; see `deploy/` and the
-    /// "Kubernetes deployment" section of `docs/configuration.md`.
+    /// tonic closes the listener as soon as this resolves, on both the plaintext
+    /// and the TLS path, so new connections are refused while in-flight streams
+    /// drain. This needs tonic >= 0.14.7 (grpc-rust#2824); older versions kept
+    /// the listener open until the drain ended. tonic has no in-process lameduck
+    /// that keeps accepting during a grace window (see grpc-rust#1940), so
+    /// deployments rely on a k8s preStop lameduck to stop routing before
+    /// SIGTERM; see `deploy/` and the "Kubernetes deployment" section of
+    /// `docs/configuration.md`.
     signal: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
     /// Force-close latch; flips when the drain deadline expires.
     force_rx: tokio::sync::watch::Receiver<bool>,
