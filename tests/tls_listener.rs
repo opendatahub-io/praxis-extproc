@@ -31,6 +31,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
 };
 
 use openssl::{
@@ -60,6 +61,12 @@ filter_chains:
     filters:
       - filter: request_id
 "#;
+
+/// How long a server may take to close its listener after the shutdown signal; generous for a loaded CI host,
+/// while a listener that stays open for the whole drain never meets it.
+const LISTENER_CLOSE_DEADLINE: Duration = Duration::from_secs(2);
+/// Pause between connect attempts while waiting for the listener to close.
+const CONNECT_RETRY: Duration = Duration::from_millis(10);
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -137,6 +144,38 @@ async fn mtls_rejects_missing_client_cert() {
     assert!(!accepted, "server must reject a client that presents no certificate");
 }
 
+#[tokio::test]
+async fn shutdown_refuses_new_connections_and_completes_open_stream() {
+    let (addr, shutdown) = serve_tls(self_signed()).await;
+    let mut client = tls_grpc_client(addr).await;
+
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let response = client.process(ReceiverStream::new(rx)).await.expect("process call");
+    let mut inbound = response.into_inner();
+
+    shutdown
+        .send(())
+        .expect("the server task must be running to receive the shutdown signal");
+    assert!(
+        connect_refused_within(addr, LISTENER_CLOSE_DEADLINE).await,
+        "a draining server must refuse new TCP connections within {LISTENER_CLOSE_DEADLINE:?}"
+    );
+
+    tx.send(request_headers("GET", "/"))
+        .await
+        .expect("the open stream must still accept messages during the drain");
+    drop(tx);
+    let msg = inbound
+        .message()
+        .await
+        .expect("the drain must not reset the open stream")
+        .expect("stream closed before a response");
+    assert!(
+        matches!(msg.response, Some(RespVariant::RequestHeaders(_))),
+        "the open stream must still be processed during the drain, got: {msg:?}"
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Server
 // -----------------------------------------------------------------------------
@@ -178,6 +217,18 @@ async fn server_accepts(cfg: tls::TlsConfig, identity: Option<(String, String)>)
     let outcome = incoming.next().await;
     drop(client.await);
     matches!(outcome, Some(Ok(_)))
+}
+
+/// Retry plain TCP connects to `addr` until one is refused or `within` passes; report whether one was refused.
+async fn connect_refused_within(addr: SocketAddr, within: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => return true,
+            _ => tokio::time::sleep(CONNECT_RETRY).await,
+        }
+    }
+    false
 }
 
 fn headers_only_pipeline() -> std::sync::Arc<praxis_filter::FilterPipeline> {

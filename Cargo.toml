@@ -92,7 +92,7 @@ thiserror = "2.0.18"
 tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-openssl = "0.6.5"
 tokio-stream = { version = "0.1.17", features = ["net"] }
-tonic = { version = "0.14.6", features = ["transport"] }
+tonic = { version = "0.14.7", features = ["transport"] }
 tonic-health = "0.14.6"
 # `log` was always on through sqlx; explicit so the macro expansions, which
 # clippy counts toward cognitive complexity, are the same in every feature set.

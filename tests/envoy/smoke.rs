@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -43,6 +43,9 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const EXTPROC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time for Envoy to receive extproc's GOAWAY after SIGTERM before the drain test sends its next request.
 const GOAWAY_SETTLE: Duration = Duration::from_millis(50);
+/// Upper bound for Envoy to fail a mid-drain request once extproc's listener is closed; far below
+/// `EXTPROC_TIMEOUT`, so a listener left open (the request waits for the timeout) fails the test.
+const MID_DRAIN_FAIL_FAST: Duration = Duration::from_secs(2);
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 // Serialize allocation through readiness so another world's backend cannot
 // claim a port released just before a child process binds it.
@@ -736,7 +739,7 @@ async fn extproc_releases_guarded_bodies_intact_through_envoy() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn envoy_drains_in_flight_stream_and_does_not_serve_mid_drain_requests() {
+async fn envoy_drains_in_flight_stream_and_fails_mid_drain_requests_fast() {
     let mut world = World::new("STREAMED", NemoReply::Pass, true).await;
 
     let held = world
@@ -754,15 +757,22 @@ async fn envoy_drains_in_flight_stream_and_does_not_serve_mid_drain_requests() {
     world.terminate_extproc();
     tokio::time::sleep(GOAWAY_SETTLE).await;
 
+    let sent_at = Instant::now();
     let mid_drain = world
         .request_within((false, false), false, EXTPROC_TIMEOUT + DEADLINE)
         .send()
         .await
         .expect("Envoy must answer the mid-drain request before the client gives up");
-    assert_eq!(
+    let answered_after = sent_at.elapsed();
+    assert_ne!(
         mid_drain.status(),
-        504,
-        "a draining extproc must not pick up a new request, so Envoy's ext_proc timeout answers it"
+        200,
+        "a draining extproc must not pick up a new request, so Envoy must fail it"
+    );
+    assert!(
+        answered_after < MID_DRAIN_FAIL_FAST,
+        "a draining extproc must close its listener so Envoy fails the request at once, not after its \
+         ext_proc timeout; answered after {answered_after:?}"
     );
 
     world.finish.notify_one();
